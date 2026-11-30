@@ -1,6 +1,7 @@
 // M5Dial -> QMX CAT controller, v3
-//   Screens: VFO / PAN / CW / AUDIO / SETUP
-//   PAN: IQ spectrum +/-24 kHz (QMX IQ mode on while the screen is open)
+//   Screens: VFO / CW / AUDIO / PAN / 3D / INFO (startup splash)
+//   3D: perspective waterfall of the PAN spectrum, newest at the front, history receding
+//   PAN: IQ spectrum, dial +/-6 kHz (QMX IQ mode on while the screen is open)
 //   (swipe left/right, or long-press the knob)
 //   CW screen: speed, CW center (QMX moves offset + sidetone with it), filter width
 //              (filter choices = filters enabled in "Choose filters")
@@ -72,7 +73,20 @@ static int band_of(uint32_t f)
         if (f >= bands[i].lo && f <= bands[i].hi) return i;
     return -1;
 }
-static bool band_visible(int i) { return bands[i].lo >= R().fmin && bands[i].hi <= R().fmax; }
+// Bands the radio reports in its "Band config." menu (metres, e.g. 20, 17 ...). Until they are
+// read, the radio profile's frequency range is used.
+static int radio_bands[16];
+static int n_radio_bands = 0;
+
+static bool band_visible(int i)
+{
+    if (n_radio_bands > 0) {
+        int m = atoi(bands[i].name);                 // "20m" -> 20
+        for (int k = 0; k < n_radio_bands; k++) if (radio_bands[k] == m) return true;
+        return false;
+    }
+    return bands[i].lo >= R().fmin && bands[i].hi <= R().fmax;
+}
 
 // ---------------- settings storage (NVS) ----------------
 static void settings_load()
@@ -86,16 +100,6 @@ static void settings_load()
     if (nvs_open("qmxctl", NVS_READONLY, &h) == ESP_OK) {
         uint8_t r = 0;
         if (nvs_get_u8(h, "radio", &r) == ESP_OK && r < NRADIOS) radio_idx = r;
-        nvs_close(h);
-    }
-}
-
-static void settings_save()
-{
-    nvs_handle_t h;
-    if (nvs_open("qmxctl", NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_u8(h, "radio", (uint8_t)radio_idx);
-        nvs_commit(h);
         nvs_close(h);
     }
 }
@@ -281,8 +285,9 @@ static void cat_send(const char *cmd)
 // ---------------- PAN: USB audio (IQ) + FFT ----------------
 // The QMX's sound card streams 48 kHz, 24-bit stereo. In IQ mode (Q91;) left/right are I/Q,
 // so an FFT of them is the spectrum +/-24 kHz around the receiver's LO.
-#define PAN_N        512                    // FFT size -> 93.75 Hz per bin
-#define PAN_AVG      6                      // FFTs averaged per display update (~15 fps)
+#define PAN_N        1024                   // FFT size -> 46.9 Hz per bin
+#define PAN_AVG      3                      // FFTs averaged per display update (~15 fps)
+#define PAN_SPAN     12000                  // Hz shown across the screen: dial +/-6 kHz
 #define PAN_W        240                    // display columns
 #define PAN_SWAP_IQ  0                      // set 1 if the spectrum is mirrored
 #define PAN_LO_OFS   12000                  // Hz: dial freq minus IQ centre (QMX uses a ~12 kHz low IF)
@@ -431,12 +436,18 @@ static void uac_task(void *)
                         if (++nacc < PAN_AVG) continue;
                         nacc = 0;
                         if (!pan_ready) {
-                            // fftshift + map 512 bins -> 240 columns (max of the bins per column)
+                            // Columns cover dial +/- PAN_SPAN/2; the dial is PAN_LO_OFS above the
+                            // IQ centre (bin 0). Each column takes the strongest bin it covers.
+                            const float bin_hz = 48000.0f / PAN_N;
+                            const float col_hz = (float)PAN_SPAN / PAN_W;
                             for (int x = 0; x < PAN_W; x++) {
-                                int b0 = x * PAN_N / PAN_W, b1 = (x + 1) * PAN_N / PAN_W;
+                                float f0 = PAN_LO_OFS - PAN_SPAN / 2 + x * col_hz;   // Hz from IQ centre
+                                int b0 = (int)floorf(f0 / bin_hz + 0.5f);
+                                int b1 = (int)floorf((f0 + col_hz) / bin_hz + 0.5f);
+                                if (b1 <= b0) b1 = b0 + 1;
                                 float m = 0;
                                 for (int b = b0; b < b1; b++) {
-                                    float pw = pan_acc[(b + PAN_N / 2) % PAN_N];
+                                    float pw = pan_acc[(b + PAN_N) % PAN_N];      // negative -> top half
                                     if (pw > m) m = pw;
                                 }
                                 pan_px[x] = 10 * log10f(m / PAN_AVG + 1e-20f);
@@ -521,9 +532,10 @@ static void send_tx()
 }
 
 // ---------------- display helpers ----------------
-enum { SCR_VFO, SCR_PAN, SCR_CW, SCR_AUDIO, SCR_SETUP, NSCR };
-static int screen = SCR_VFO;
-static int radio_sel = 0;           // SETUP screen cursor
+enum { SCR_VFO, SCR_CW, SCR_AUDIO, SCR_PAN, SCR_W3D, SCR_INFO, NSCR };
+static int screen = SCR_INFO;       // start on the splash / info screen
+static bool splash_auto = true;     // leave the splash automatically once the radio is identified
+static uint32_t splash_ready_t = 0;
 
 // Centred text at (centre + dx, centre + dy), clearing 'pad' pixels of width behind it
 static void text_at(const char *s, int dx, int dy, const lgfx::IFont *font, uint16_t fg,
@@ -730,25 +742,36 @@ static bool rit_tap(int x, int y)
     return button_hit(x, y, RIT_BTN_DX, BOT_BTN_DY, BOT_BTN_W, BOT_BTN_H);
 }
 
-// ----- SETUP screen -----
-static void setup_conn()
+// ----- INFO / splash screen -----
+static int bscan_state = 0;          // band read: 0 not started, 1 running, 2 done (defined here
+                                     // so the splash can show progress)
+static void info_status()
 {
     char s[40];
-    if (connected) line("connected", -48, &fonts::FreeSans9pt7b, TFT_GREEN, 170);
-    else           line("no radio", -48, &fonts::FreeSans9pt7b, TFT_ORANGE, 170);
+    if (connected && bscan_state == 2 && n_radio_bands > 0) {
+        int hi = radio_bands[0], lo = radio_bands[0];       // in metres
+        for (int k = 1; k < n_radio_bands; k++) {
+            if (radio_bands[k] > hi) hi = radio_bands[k];
+            if (radio_bands[k] < lo) lo = radio_bands[k];
+        }
+        snprintf(s, sizeof(s), "%s %d-%d", R().name, hi, lo);
+        line(s, 0, &fonts::FreeSansBold18pt7b, TFT_GREEN, 210);
+    } else if (connected && bscan_state == 2) {
+        line(R().name, 0, &fonts::FreeSansBold18pt7b, TFT_GREEN, 210);
+    } else if (connected) {
+        line("identifying...", 0, &fonts::FreeSans12pt7b, TFT_YELLOW, 210);
+    } else {
+        line("waiting for radio", 0, &fonts::FreeSans12pt7b, TFT_ORANGE, 210);
+    }
     if (seen_vid) snprintf(s, sizeof(s), "USB %04X:%04X  if %d", seen_vid, seen_pid,
                            connected ? open_if : cdc_if);
     else          snprintf(s, sizeof(s), "USB --");
-    line(s, -26, &fonts::FreeSans9pt7b, TFT_DARKGREY, 190);
+    line(s, 34, &fonts::FreeSans9pt7b, TFT_DARKGREY, 190);
 }
-static void setup_radio()
+static void info_draw()
 {
-    char s[32];
-    snprintf(s, sizeof(s), "<  %s  >", radios[radio_sel].name);
-    line(s, 18, &fonts::FreeSansBold12pt7b,
-         radio_sel == radio_idx ? TFT_GREEN : TFT_YELLOW, 190);
-    line(radio_sel == radio_idx ? "active" : "press to select", 46,
-         &fonts::FreeSans9pt7b, TFT_DARKGREY, 170);
+    info_status();
+    line("QMX Dial by AH6K", 70, &fonts::FreeSans9pt7b, TFT_LIGHTGREY, 180);
 }
 
 // ---------------- CW screen ----------------
@@ -792,7 +815,8 @@ static uint32_t conn_t = 0;                 // when the radio connected (scan st
 static int  cw_poll_n = 0;                  // rotates center / keyer / filter reads
 
 // One MM request in flight at a time, so we know what each reply belongs to
-enum { MM_IDLE, MM_GET_KEYER, MM_GET_CTR, MM_GET_COMP, MM_GET_STV, MM_GET_BW,
+static int bscan_i = 0;
+enum { MM_IDLE, MM_BAND_NAME, MM_GET_KEYER, MM_GET_CTR, MM_GET_COMP, MM_GET_STV, MM_GET_BW,
        MM_FILT_NAME, MM_FILT_EN, MM_CW_ITEM, MM_SET };
 static int mm_state = MM_IDLE;
 static uint32_t mm_t = 0;
@@ -1150,6 +1174,17 @@ static void mm_reply(const char *r)
                 }
             }
             break;
+        case MM_BAND_NAME:                  // "MM20;" = 20 m; 0 or "?;" = no more bands
+            {
+                int m = ok ? atoi(r + 2) : 0;
+                if (m > 0 && n_radio_bands < 16) radio_bands[n_radio_bands++] = m;
+                if (!ok || ++bscan_i >= 16) {
+                    bscan_state = 2;
+                    if (screen == SCR_INFO) info_status();
+                    if (screen == SCR_VFO)  vfo_info();
+                }
+            }
+            break;
         case MM_GET_STV:
             if (!ok) {
                 if (!stv_na) { stv_na = true; if (screen == SCR_AUDIO) au_stv(); }
@@ -1217,6 +1252,7 @@ static void cw_service(uint32_t now)
 {
     if (!connected) {
         mm_state = MM_IDLE;
+        bscan_state = 0;                    // re-read the bands on the next connection
         if (fscan != FS_START) {            // rescan filters on the next connection
             fscan = FS_START;
             all_n = filt_n = 0;
@@ -1231,11 +1267,16 @@ static void cw_service(uint32_t now)
         if (now - mm_t > 1000) {
             int st = mm_state;
             mm_state = MM_IDLE;
-            bool scan = (st == MM_FILT_NAME || st == MM_FILT_EN || st == MM_CW_ITEM);
+            bool scan = (st == MM_FILT_NAME || st == MM_FILT_EN || st == MM_CW_ITEM ||
+                         st == MM_BAND_NAME);
             if (scan && ++fscan_retry > 2) {     // no answer 3 times: skip on
                 fscan_retry = 0;
-                if (st == MM_FILT_EN) fscan_i++;
-                else                  fscan_end();
+                if (st == MM_BAND_NAME) {
+                    bscan_state = 2;
+                    if (screen == SCR_INFO) info_status();
+                }
+                else if (st == MM_FILT_EN) fscan_i++;
+                else                       fscan_end();
             }
             // otherwise fscan_step() repeats the same request on the next pass
         }
@@ -1250,6 +1291,21 @@ static void cw_service(uint32_t now)
         bw_dirty = false;
         bw_set_t = now;
         if (screen == SCR_CW) cw_bw_draw();
+        return;
+    }
+
+    // Bands: read "Band name (m)" from each column of the Band config. table, once per connection
+    if (bscan_state != 2) {
+        if (now - conn_t < 800) return;     // let the radio settle after connecting
+        if (bscan_state == 0) {
+            bscan_state = 1;
+            bscan_i = 0;
+            n_radio_bands = 0;
+            fscan_retry = 0;
+        }
+        char cmd[64];
+        snprintf(cmd, sizeof(cmd), "MMBand config.|Band name (m)[%d];", bscan_i);
+        mm_send(MM_BAND_NAME, cmd);
         return;
     }
 
@@ -1343,26 +1399,38 @@ static void cw_service(uint32_t now)
 static M5Canvas *pan_spr = nullptr;
 static float pan_floor = -120;              // auto-tracked noise floor (dB)
 
-static float pan_hz_per_px() { return (float)pan_rate / PAN_W; }
+static float pan_hz_per_px() { return (float)PAN_SPAN / PAN_W; }
 static uint32_t step_freq(uint32_t f0, int delta);
 
+// Sprites are created when their screen is shown and freed when it is left (RAM is tight)
+static M5Canvas *make_sprite(int w, int h, int depth)
+{
+    M5Canvas *c = new M5Canvas(&M5.Display);
+    c->setColorDepth(depth);
+    if (!c->createSprite(w, h)) { delete c; return nullptr; }
+    return c;
+}
+static void free_sprite(M5Canvas *&c)
+{
+    if (c) { c->deleteSprite(); delete c; c = nullptr; }
+}
+
+static bool spec_screen(int s) { return s == SCR_PAN || s == SCR_W3D; }
+
+// Frequency and mode at the top of the PAN and 3D screens
 static void pan_header()
 {
-    char s[32], f[20];
+    char f[20];
     fmt_freq(f, sizeof(f), freq);
     text_at(f, 0, -78, &fonts::FreeSansBold12pt7b, TFT_GREEN, 200);
-    char st[16];
-    if (step >= 1000) snprintf(st, sizeof(st), "%lu kHz", (unsigned long)(step / 1000));
-    else              snprintf(st, sizeof(st), "%lu Hz", (unsigned long)step);
-    snprintf(s, sizeof(s), "%s   step %s", mode_name(mode), st);
-    text_at(s, 0, -56, &fonts::FreeSans9pt7b, TFT_CYAN, 160);
+    text_at(mode_name(mode), 0, -56, &fonts::FreeSans9pt7b, TFT_CYAN, 100);
 }
 
 // Edge labels relative to the dial frequency, e.g. "-36k" ... "+12k"
 static void pan_scale()
 {
-    int lo_k = (int)lroundf((-pan_rate / 2 - PAN_LO_OFS) / 1000.0f);
-    int hi_k = (int)lroundf(( pan_rate / 2 - PAN_LO_OFS) / 1000.0f);
+    int lo_k = -PAN_SPAN / 2000;
+    int hi_k =  PAN_SPAN / 2000;
     char s[12];
     snprintf(s, sizeof(s), "%+dk", lo_k);
     text_at(s, -78, 48, &fonts::FreeSans9pt7b, TFT_DARKGREY, 44);
@@ -1371,18 +1439,15 @@ static void pan_scale()
     text_at(pan_audio_ok ? "" : "no audio", 0, 48, &fonts::FreeSans9pt7b, TFT_ORANGE, 90);
 }
 
-// Column of the dial frequency: right of the IQ centre by PAN_LO_OFS
-static int pan_marker_x() { return PAN_W / 2 + (int)lroundf(PAN_LO_OFS / pan_hz_per_px()); }
+// The dial frequency is always the centre column (the view is dial +/- PAN_SPAN/2)
+static int pan_marker_x() { return PAN_W / 2; }
 
-static void pan_draw_spectrum()
+// Take the latest spectrum and update the auto noise floor; returns the dB level at the bottom
+static float pan_take(float *px)
 {
-    if (!pan_spr) return;
-    float px[PAN_W];
-    memcpy(px, pan_px, sizeof(px));
+    memcpy(px, pan_px, sizeof(float) * PAN_W);
     pan_ready = false;
-
-    // Noise floor: slowly track the 20th-percentile column level
-    float sorted[PAN_W];
+    float sorted[PAN_W];                             // floor = 20th-percentile column
     memcpy(sorted, px, sizeof(sorted));
     int k = PAN_W / 5;
     for (int i = 0; i <= k; i++)                     // partial selection sort
@@ -1390,7 +1455,14 @@ static void pan_draw_spectrum()
             if (sorted[j] < sorted[i]) { float t = sorted[i]; sorted[i] = sorted[j]; sorted[j] = t; }
     float nf = sorted[k];
     pan_floor = (pan_floor < -119) ? nf : pan_floor * 0.9f + nf * 0.1f;
-    float bottom = pan_floor - 5;
+    return pan_floor - 5;
+}
+
+static void pan_draw_spectrum()
+{
+    if (!pan_spr) return;
+    float px[PAN_W];
+    float bottom = pan_take(px);
 
     auto &c = *pan_spr;
     c.fillSprite(TFT_BLACK);
@@ -1412,18 +1484,16 @@ static void pan_draw_spectrum()
 
 static void pan_draw()
 {
+    if (!pan_spr) pan_spr = make_sprite(PAN_W, PAN_H, 16);
     line("PAN", -98, &fonts::FreeSans9pt7b, TFT_DARKGREY, 60);
     pan_header();
     pan_scale();
     pan_ready = false;
 }
 
+// Entering / leaving the spectrum screens (PAN, 3D): IQ mode on / off
 static void pan_enter()
 {
-    if (!pan_spr) {
-        pan_spr = new M5Canvas(&M5.Display);
-        if (!pan_spr->createSprite(PAN_W, PAN_H)) { delete pan_spr; pan_spr = nullptr; }
-    }
     pan_floor = -120;
     pan_active = true;
     cat_send("Q91;");                         // IQ mode on (not saved by the QMX)
@@ -1433,7 +1503,6 @@ static void pan_leave()
 {
     pan_active = false;
     cat_send("Q90;");                         // back to normal audio
-    if (pan_spr) { pan_spr->deleteSprite(); delete pan_spr; pan_spr = nullptr; }
 }
 
 static void pan_tune(int d)
@@ -1441,14 +1510,6 @@ static void pan_tune(int d)
     if (freq == 0 || d == 0) return;
     freq = step_freq(freq, d);
     send_freq();
-    pan_header();
-}
-
-static void pan_next_step()
-{
-    int i = 0;
-    while (i < NSTEPS && steps[i] <= step) i++;
-    step = (i < NSTEPS) ? steps[i] : steps[0];
     pan_header();
 }
 
@@ -1465,6 +1526,107 @@ static void pan_tap(int x, int y)
     pan_header();
 }
 
+// ---------------- 3D waterfall screen ----------------
+// Each new spectrum becomes the front row; older rows shrink towards a horizon, like a
+// perspective view of the band receding into the distance. Drawn back to front, with each
+// row blanking what lies behind it.
+#define W3D_ROWS   36                       // history depth (~2.4 s at 15 updates/s)
+#define W3D_Y      72                       // area top (screen y)
+#define W3D_H      112                      // area height
+#define W3D_FRONT  0.86f                    // front row width (fraction of 240 px)
+#define W3D_BACK   0.50f                    // back row width (fraction of 240 px)
+#define W3D_AMP    58.0f                    // front row peak height, px
+#define W3D_DECIM  2                        // spectra merged per row (2 = rows flow back half as fast)
+
+static M5Canvas *w3d_spr = nullptr;
+static uint8_t  *w3d_hist = nullptr;        // W3D_ROWS x PAN_W levels, 0..255
+static int w3d_head = 0, w3d_n = 0;
+static uint8_t w3d_merge[PAN_W];            // peak-hold of the spectra going into the next row
+static int w3d_merged = 0;
+
+// Level 0..255 -> blue / cyan / yellow / red, dimmed by bright (0..1)
+static uint16_t w3d_color(int lv, float bright)
+{
+    float r, g, b, t = lv / 255.0f;
+    if (t < 0.33f)      { float u = t / 0.33f;          r = 0;     g = u;     b = 0.5f + 0.5f * u; }
+    else if (t < 0.66f) { float u = (t - 0.33f) / 0.33f; r = u;     g = 1;     b = 1 - u; }
+    else                { float u = (t - 0.66f) / 0.34f; r = 1;     g = 1 - u; b = 0; }
+    return M5.Display.color565((uint8_t)(r * 255 * bright), (uint8_t)(g * 255 * bright),
+                               (uint8_t)(b * 255 * bright));
+}
+
+static void w3d_frame()
+{
+    if (!w3d_spr || !w3d_hist) { pan_ready = false; return; }
+    float px[PAN_W];
+    float bottom = pan_take(px);
+
+    // Merge W3D_DECIM spectra into one row (peak hold, so short signals aren't lost)
+    for (int x = 0; x < PAN_W; x++) {
+        float v = (px[x] - bottom) / PAN_RANGE;
+        uint8_t lv = (uint8_t)(v < 0 ? 0 : v > 1 ? 255 : v * 255);
+        if (w3d_merged == 0 || lv > w3d_merge[x]) w3d_merge[x] = lv;
+    }
+    if (++w3d_merged < W3D_DECIM) return;    // not a new row yet
+    w3d_merged = 0;
+
+    memcpy(w3d_hist + w3d_head * PAN_W, w3d_merge, PAN_W);   // newest row
+    w3d_head = (w3d_head + 1) % W3D_ROWS;
+    if (w3d_n < W3D_ROWS) w3d_n++;
+
+    auto &c = *w3d_spr;
+    c.fillSprite(TFT_BLACK);
+    const int cx = PAN_W / 2, base_front = W3D_H - 5, horizon = 4;
+    for (int r = w3d_n - 1; r >= 0; r--) {                 // oldest (back) first
+        const uint8_t *src = w3d_hist + ((w3d_head - 1 - r + 2 * W3D_ROWS) % W3D_ROWS) * PAN_W;
+        float t = (float)r / (W3D_ROWS - 1);               // 0 front .. 1 back
+        float p = W3D_FRONT / (1 + t * (W3D_FRONT / W3D_BACK - 1));   // perspective scale
+        int base = horizon + (int)((base_front - horizon) * (p - W3D_BACK) / (W3D_FRONT - W3D_BACK));
+        float amp = W3D_AMP * p / W3D_FRONT;
+        float bright = 0.35f + 0.65f * (1 - t);
+        int half = (int)(PAN_W / 2 * p);
+        int prev_y = -1;
+        for (int xs = cx - half; xs <= cx + half; xs++) {
+            int sx = cx + (int)((xs - cx) / p);
+            if (sx < 0) sx = 0;
+            if (sx >= PAN_W) sx = PAN_W - 1;
+            int lv = src[sx];
+            int y = base - (int)(lv * amp / 255);
+            c.drawFastVLine(xs, y, base - y + 1, TFT_BLACK);    // hide rows behind
+            uint16_t col = w3d_color(lv, bright);
+            if (prev_y >= 0) c.drawLine(xs - 1, prev_y, xs, y, col);
+            else             c.drawPixel(xs, y, col);
+            prev_y = y;
+        }
+    }
+    c.drawFastVLine(cx, base_front + 1, 4, TFT_RED);       // dial frequency marker
+    c.pushSprite(0, W3D_Y);
+}
+
+static void w3d_draw()
+{
+    if (!w3d_hist) {
+        w3d_hist = (uint8_t *)calloc(W3D_ROWS, PAN_W);
+        w3d_head = w3d_n = w3d_merged = 0;
+    }
+    if (!w3d_spr) w3d_spr = make_sprite(PAN_W, W3D_H, 8);
+    line("3D", -98, &fonts::FreeSans9pt7b, TFT_DARKGREY, 60);
+    pan_header();
+    char s[12];
+    snprintf(s, sizeof(s), "%+dk", -PAN_SPAN / 2000);
+    text_at(s, -70, 74, &fonts::FreeSans9pt7b, TFT_DARKGREY, 44);
+    snprintf(s, sizeof(s), "%+dk", PAN_SPAN / 2000);
+    text_at(s,  70, 74, &fonts::FreeSans9pt7b, TFT_DARKGREY, 44);
+    if (!pan_audio_ok) text_at("no audio", 0, 74, &fonts::FreeSans9pt7b, TFT_ORANGE, 90);
+    pan_ready = false;
+}
+
+static void w3d_free()
+{
+    free_sprite(w3d_spr);
+    if (w3d_hist) { free(w3d_hist); w3d_hist = nullptr; }
+}
+
 static void draw_screen()
 {
     M5.Display.fillScreen(TFT_BLACK);
@@ -1475,17 +1637,17 @@ static void draw_screen()
         case SCR_PAN:
             pan_draw();
             break;
+        case SCR_W3D:
+            w3d_draw();
+            break;
         case SCR_CW:
             cw_draw();
             break;
         case SCR_AUDIO:
             au_draw();
             break;
-        case SCR_SETUP:
-            line("SETUP", -72, &fonts::FreeSans9pt7b, TFT_DARKGREY, 100);
-            setup_conn();
-            line("Radio", -2, &fonts::FreeSans9pt7b, TFT_LIGHTGREY, 100);
-            setup_radio();
+        case SCR_INFO:
+            info_draw();
             break;
     }
     draw_page_dots();
@@ -1495,11 +1657,13 @@ static void draw_screen()
 static void goto_screen(int s)
 {
     int prev = screen;
+    splash_auto = false;
     screen = (s + NSCR) % NSCR;
-    if (prev == SCR_PAN && screen != SCR_PAN) pan_leave();
-    if (prev != SCR_PAN && screen == SCR_PAN) pan_enter();
+    if (spec_screen(prev) && !spec_screen(screen)) pan_leave();
+    if (!spec_screen(prev) && spec_screen(screen)) pan_enter();
+    if (prev == SCR_PAN && screen != SCR_PAN) free_sprite(pan_spr);
+    if (prev == SCR_W3D && screen != SCR_W3D) w3d_free();
     rit_edit = false;
-    if (screen == SCR_SETUP) radio_sel = radio_idx;
     if (screen == SCR_CW) {
         cw_poll_t = 0;                          // refresh values straight away
         if (fscan == FS_DONE && (!path_bw[0] || !path_ctr[0] || !filt_n))
@@ -1708,19 +1872,6 @@ static void next_band()
     vfo_info();
 }
 
-static void radio_move(int delta)
-{
-    radio_sel = ((radio_sel + delta) % NRADIOS + NRADIOS) % NRADIOS;
-    setup_radio();
-}
-
-static void radio_select()
-{
-    radio_idx = radio_sel;
-    settings_save();
-    setup_conn();
-    setup_radio();
-}
 
 // ---------------- CAT replies ----------------
 static void handle_reply(const char *r)
@@ -1787,7 +1938,7 @@ static void handle_reply(const char *r)
                 freq = f;
                 int b = band_of(freq);
                 if (b >= 0) band_last[b] = freq;
-                if (screen == SCR_PAN) pan_header();
+                if (spec_screen(screen)) pan_header();
                 if (screen == SCR_VFO) {
                     if (tx_target()) vfo_status(); else vfo_freq();   // RX is on the small line
                     if (b != old_band) vfo_info();
@@ -1795,7 +1946,7 @@ static void handle_reply(const char *r)
             }
             if (m != mode) {
                 mode = m;
-                if (screen == SCR_PAN) pan_header();
+                if (spec_screen(screen)) pan_header();
                 if (screen == SCR_VFO) vfo_mode();
             }
             if (v != vfo_rx || sp != split) {
@@ -1849,10 +2000,10 @@ extern "C" void app_main(void)
             shown_vid = seen_vid;
             if (connected) {
                 cat_send("IF;"); cat_send("KS;"); conn_t = now;
-                if (screen == SCR_PAN) cat_send("Q91;");
+                if (spec_screen(screen)) cat_send("Q91;");
             }
             if (screen == SCR_VFO)   vfo_status();
-            if (screen == SCR_SETUP) setup_conn();
+            if (screen == SCR_INFO) info_status();
         }
 
         // ---- input ----
@@ -1903,14 +2054,17 @@ extern "C" void app_main(void)
                 }
                 break;
             case SCR_PAN:
-                if (d)     pan_tune(d);                // knob = tune
-                if (click) pan_next_step();            // knob press = step
+                if (d)     pan_tune(d);                // knob = tune (current step)
                 if (tap)   pan_tap(t.x, t.y);          // tap spectrum = tune there
                 if (pan_ready) pan_draw_spectrum();
                 {
                     static bool shown_audio = false;
                     if (pan_audio_ok != shown_audio) { shown_audio = pan_audio_ok; pan_scale(); }
                 }
+                break;
+            case SCR_W3D:
+                if (d) pan_tune(d);                    // knob = tune
+                if (pan_ready) w3d_frame();
                 break;
             case SCR_CW:
                 if (d)   cw_speed_adj(d);              // knob = keyer speed
@@ -1920,13 +2074,17 @@ extern "C" void app_main(void)
                 if (d)   af_adj(d);                    // knob = volume
                 if (tap) au_tap(t.x, t.y);
                 break;
-            case SCR_SETUP:
-                if (d)             radio_move(d);
-                if (click || tap)  radio_select();
+            case SCR_INFO:
                 break;
         }
 
         cw_service(now);
+
+        // Splash: once the radio is identified, show it for 3 s, then go to the VFO screen
+        if (splash_auto && screen == SCR_INFO && connected && bscan_state == 2) {
+            if (!splash_ready_t) { splash_ready_t = now; info_status(); }
+            else if (now - splash_ready_t >= 3000) goto_screen(SCR_VFO);
+        }
 
         // ---- poll the radio ----
         if (connected && now - last_poll > 300 && now - last_tune > 500) {
