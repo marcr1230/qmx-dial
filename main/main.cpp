@@ -1,7 +1,7 @@
 // M5Dial -> QMX CAT controller, v3
 //   Screens: VFO / CW / AUDIO / PAN (spectrum or 3D, button at top) / INFO (startup splash)
 //   3D: perspective waterfall of the PAN spectrum, newest at the front, history receding
-//   PAN: IQ spectrum, dial +/-6 kHz (QMX IQ mode on while the screen is open)
+//   PAN: IQ spectrum, dial +/-3..12 kHz (tap the edge labels) (QMX IQ mode on while the screen is open)
 //   Wi-Fi: joins the saved network, else runs access point "QMX-Dial" with a setup page at
 //   http://192.168.4.1 . CAT server (Hamlib rigctld protocol) on port 4532 either way.
 //   INFO screen long-touch = start Wi-Fi setup.
@@ -118,6 +118,7 @@ static void settings_save_u8(const char *key, uint8_t v)
 }
 
 static bool tx_regen_saved = true;          // loaded before the audio code starts
+static uint8_t pan_span_saved = 1;          // PAN/3D range level 0..3 = +/-3, 6, 9, 12 kHz
 
 static void settings_load()
 {
@@ -132,6 +133,8 @@ static void settings_load()
         if (nvs_get_u8(h, "radio", &r) == ESP_OK && r < NRADIOS) radio_idx = r;
         uint8_t tr = 1;
         if (nvs_get_u8(h, "txboost", &tr) == ESP_OK) tx_regen_saved = tr != 0;
+        uint8_t ps = 1;
+        if (nvs_get_u8(h, "panspan", &ps) == ESP_OK && ps < 4) pan_span_saved = ps;
         nvs_close(h);
     }
 }
@@ -330,7 +333,12 @@ static void cat_send(const char *cmd)
 // so an FFT of them is the spectrum +/-24 kHz around the receiver's LO.
 #define PAN_N        1024                   // FFT size -> 46.9 Hz per bin
 #define PAN_AVG      3                      // FFTs averaged per display update (~15 fps)
-#define PAN_SPAN     12000                  // Hz shown across the screen: dial +/-6 kHz
+// Hz shown across the screen, symmetric about the dial: 6000..24000 = +/-3..+/-12 kHz.
+// +/-12 kHz is the most the 48 kHz IQ stream allows around the dial (it sits 12 kHz above
+// the IQ centre), and at that width the left edge reaches the IQ centre (DC spike).
+#define PAN_SPAN_STEP 6000
+#define PAN_SPAN_LEVELS 4
+static volatile int pan_span = 12000;
 #define PAN_W        240                    // display columns
 #define PAN_SWAP_IQ  0                      // set 1 if the spectrum is mirrored
 #define PAN_LO_OFS   12000                  // Hz: dial freq minus IQ centre (QMX uses a ~12 kHz low IF)
@@ -814,12 +822,13 @@ static void uac_task(void *)
                         if (++nacc < PAN_AVG) continue;
                         nacc = 0;
                         if (!pan_ready) {
-                            // Columns cover dial +/- PAN_SPAN/2; the dial is PAN_LO_OFS above the
+                            // Columns cover dial +/- pan_span/2; the dial is PAN_LO_OFS above the
                             // IQ centre (bin 0). Each column takes the strongest bin it covers.
                             const float bin_hz = 48000.0f / PAN_N;
-                            const float col_hz = (float)PAN_SPAN / PAN_W;
+                            const int span = pan_span;
+                            const float col_hz = (float)span / PAN_W;
                             for (int x = 0; x < PAN_W; x++) {
-                                float f0 = PAN_LO_OFS - PAN_SPAN / 2 + x * col_hz;   // Hz from IQ centre
+                                float f0 = PAN_LO_OFS - span / 2 + x * col_hz;       // Hz from IQ centre
                                 int b0 = (int)floorf(f0 / bin_hz + 0.5f);
                                 int b1 = (int)floorf((f0 + col_hz) / bin_hz + 0.5f);
                                 if (b1 <= b0) b1 = b0 + 1;
@@ -2631,7 +2640,7 @@ static void cw_service(uint32_t now)
 static M5Canvas *pan_spr = nullptr;
 static float pan_floor = -120;              // auto-tracked noise floor (dB)
 
-static float pan_hz_per_px() { return (float)PAN_SPAN / PAN_W; }
+static float pan_hz_per_px() { return (float)pan_span / PAN_W; }
 // Sprites are created when their screen is shown and freed when it is left (RAM is tight)
 static M5Canvas *make_sprite(int w, int h, int depth)
 {
@@ -2672,19 +2681,36 @@ static void pan_header()
 }
 
 // Edge labels relative to the dial frequency, e.g. "-36k" ... "+12k"
-static void pan_scale()
+// Tap the left label to narrow the range, the right one to widen it (both views).
+#define SPAN_LBL_DX_PAN 78
+#define SPAN_LBL_DY_PAN 48
+#define SPAN_LBL_DX_3D  70
+#define SPAN_LBL_DY_3D  74
+#define SPAN_LBL_W      50                  // tap area
+#define SPAN_LBL_H      30
+static void span_labels(int dx, int dy)
 {
-    int lo_k = -PAN_SPAN / 2000;
-    int hi_k =  PAN_SPAN / 2000;
     char s[12];
-    snprintf(s, sizeof(s), "%+dk", lo_k);
-    text_at(s, -78, 48, &fonts::FreeSans9pt7b, TFT_DARKGREY, 44);
-    snprintf(s, sizeof(s), "%+dk", hi_k);
-    text_at(s,  78, 48, &fonts::FreeSans9pt7b, TFT_DARKGREY, 44);
+    int k = pan_span / 2000;
+    bool lo_end = pan_span <= PAN_SPAN_STEP, hi_end = pan_span >= PAN_SPAN_STEP * PAN_SPAN_LEVELS;
+    snprintf(s, sizeof(s), "-%dk", k);
+    text_at(s, -dx, dy, &fonts::FreeSans9pt7b, lo_end ? TFT_DARKGREY : TFT_LIGHTGREY, 44);
+    snprintf(s, sizeof(s), "+%dk", k);
+    text_at(s,  dx, dy, &fonts::FreeSans9pt7b, hi_end ? TFT_DARKGREY : TFT_LIGHTGREY, 44);
+}
+static void pan_scale() { span_labels(SPAN_LBL_DX_PAN, SPAN_LBL_DY_PAN); }
 
+// Returns -1 (narrower) / +1 (wider) if a range label was tapped, else 0
+static int span_label_hit(int x, int y)
+{
+    int dx = pan_3d ? SPAN_LBL_DX_3D : SPAN_LBL_DX_PAN;
+    int dy = pan_3d ? SPAN_LBL_DY_3D : SPAN_LBL_DY_PAN;
+    if (button_hit(x, y, -dx, dy, SPAN_LBL_W, SPAN_LBL_H)) return -1;
+    if (button_hit(x, y,  dx, dy, SPAN_LBL_W, SPAN_LBL_H)) return +1;
+    return 0;
 }
 
-// The dial frequency is always the centre column (the view is dial +/- PAN_SPAN/2)
+// The dial frequency is always the centre column (the view is dial +/- pan_span/2)
 static int pan_marker_x() { return PAN_W / 2; }
 
 // Take the latest spectrum and update the auto noise floor; returns the dB level at the bottom
@@ -2783,7 +2809,7 @@ static void pan_tap(int x, int y)
 #define W3D_BACK   0.50f                    // back row width (fraction of 240 px)
 #define W3D_AMP    70.0f                    // front row peak height, px
 #define W3D_GRID   0x6B6D                   // grid colour (mid grey)
-#define W3D_GRID_HZ 2000                    // floor lines every 2 kHz
+#define W3D_GRID_HZ (pan_span <= 6000 ? 1000 : 2000)   // floor lines every 1 or 2 kHz
 #define W3D_GRID_ROWS 6                     // depth lines / wall posts every 6 rows
 #define W3D_DECIM_MAX 8                     // slowest setting: 8 spectra merged per row
 
@@ -2835,7 +2861,7 @@ static void w3d_frame()
     c.fillSprite(TFT_BLACK);
     const int cx = PAN_W / 2, base_front = W3D_H - 5;
     const int horizon = (int)(W3D_AMP * W3D_BACK / W3D_FRONT) + 2;   // back-row peaks stay in view
-    const float px_per_grid = W3D_GRID_HZ / pan_hz_per_px();
+    const float px_per_grid = (float)W3D_GRID_HZ / pan_hz_per_px();
     const int ngrid = (int)((PAN_W / 2) / px_per_grid);      // frequency lines each side of centre
 
     // Row geometry: scale p, baseline y, peak height
@@ -2911,11 +2937,7 @@ static void w3d_draw()
     if (!w3d_spr) w3d_spr = make_sprite(PAN_W, W3D_H, 8);
     view_btn();
     pan_header();
-    char s[12];
-    snprintf(s, sizeof(s), "%+dk", -PAN_SPAN / 2000);
-    text_at(s, -70, 74, &fonts::FreeSans9pt7b, TFT_DARKGREY, 44);
-    snprintf(s, sizeof(s), "%+dk", PAN_SPAN / 2000);
-    text_at(s,  70, 74, &fonts::FreeSans9pt7b, TFT_DARKGREY, 44);
+    span_labels(SPAN_LBL_DX_3D, SPAN_LBL_DY_3D);
     w3d_edit = false;
     w3d_btn();
     pan_ready = false;
@@ -2968,6 +2990,21 @@ static void w3d_free()
 {
     free_sprite(w3d_spr);
     if (w3d_hist) { free(w3d_hist); w3d_hist = nullptr; }
+}
+
+// Range label tapped: step +/-3 kHz between +/-3 and +/-12 kHz (saved)
+static void draw_screen();
+static void pan_span_adj(int d)
+{
+    int s = pan_span + d * PAN_SPAN_STEP;
+    if (s < PAN_SPAN_STEP) s = PAN_SPAN_STEP;
+    if (s > PAN_SPAN_STEP * PAN_SPAN_LEVELS) s = PAN_SPAN_STEP * PAN_SPAN_LEVELS;
+    if (s == pan_span) return;
+    pan_span = s;
+    settings_save_u8("panspan", (uint8_t)(s / PAN_SPAN_STEP - 1));
+    w3d_n = w3d_head = w3d_merged = 0;      // old waterfall rows were at the other scale
+    pan_ready = false;
+    draw_screen();
 }
 
 static void draw_screen()
@@ -3442,6 +3479,7 @@ extern "C" void app_main(void)
 
     settings_load();
     tx_regen = tx_regen_saved;
+    pan_span = (pan_span_saved + 1) * PAN_SPAN_STEP;
     for (int i = 0; i < NBANDS; i++) band_last[i] = bands[i].def;
 
     rxq = xQueueCreate(8, sizeof(reply_t));
@@ -3521,6 +3559,10 @@ extern "C" void app_main(void)
                 }
                 break;
             case SCR_PAN:
+                if (tap) {                             // range labels: narrower / wider
+                    int sd = span_label_hit(t.x, t.y);
+                    if (sd) { pan_span_adj(sd); break; }
+                }
                 if (tap && view_btn_hit(t.x, t.y)) {   // toggle spectrum <-> 3D waterfall
                     pan_3d = !pan_3d;                  // both buffers stay until leaving the screen
                     w3d_edit = false;
